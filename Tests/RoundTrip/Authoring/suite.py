@@ -423,13 +423,13 @@ def subsystems():
     clear = g.call("/Script/Engine.InputDeviceSubsystem:RemoveAllDeviceProperties", target=devices["ReturnValue"])
     stats = g.node("K2Node_GetSubsystem", {"CustomClass": "/Script/Engine.ViewportStatsSubsystem"})
     remove = g.call("/Script/Engine.ViewportStatsSubsystem:RemoveDisplayDelegate", target=stats["ReturnValue"], IndexToRemove=0)
-    from_pc = g.node("K2Node_GetSubsystemFromPC", {"CustomClass": "/Script/CommonInput.CommonInputSubsystem"})
+    from_pc = g.node("K2Node_GetSubsystemFromPC", {"CustomClass": "/Script/EnhancedInput.EnhancedInputLocalPlayerSubsystem"})
     g.link(g.call("GameplayStatics.GetPlayerController", PlayerIndex=0).out, from_pc["PlayerController"])
-    pointer = g.branch(g.call("/Script/CommonInput.CommonInputSubsystem:IsUsingPointerInput", target=from_pc["ReturnValue"]))
+    valid = g.branch(g.call("KismetSystemLibrary.IsValid", Object=from_pc["ReturnValue"]))
     g.chain(g.event("ReceiveBeginPlay"), recording)
     g.chain(recording["then"], g.print(name.out))
-    g.chain(recording["else"], clear, remove, pointer)
-    g.chain(pointer["then"], g.print("pointer"))
+    g.chain(recording["else"], clear, remove, valid)
+    g.chain(valid["then"], g.print("valid"))
     return bp
 
 
@@ -437,12 +437,12 @@ def widget_subsystems():
     bp = (Blueprint("W_RT_Subsystems", parent="/Script/UMG.UserWidget", factory="/Script/UMGEditor.WidgetBlueprintFactory")
           .widget("/Script/UMG.CanvasPanel", "Root"))
     g = bp.graph()
-    common = g.node("K2Node_GetSubsystem", {"CustomClass": "/Script/CommonInput.CommonInputSubsystem"})
-    gamepad = g.call("/Script/CommonInput.CommonInputSubsystem:GetCurrentGamepadName", target=common["ReturnValue"])
+    local_sub = g.node("K2Node_GetSubsystem", {"CustomClass": "/Script/EnhancedInput.EnhancedInputLocalPlayerSubsystem"})
+    sub_name = g.call("KismetSystemLibrary.GetDisplayName", Object=local_sub["ReturnValue"])
     replay = g.node("K2Node_GetSubsystem", {"CustomClass": "/Script/Engine.ReplaySubsystem"})
     playing = g.branch(g.call("/Script/Engine.ReplaySubsystem:IsPlaying", target=replay["ReturnValue"]))
     g.chain(g.event("Construct", owner="/Script/UMG.UserWidget"),
-            g.print(g.call("KismetStringLibrary.Conv_NameToString", InName=gamepad.out)), playing)
+            g.print(sub_name.out), playing)
     g.chain(playing["then"], g.print("replay"))
     return bp
 
