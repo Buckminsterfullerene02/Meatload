@@ -3,7 +3,10 @@
 #include "Blueprint/BlueprintReconstruction.h"
 #include "Engine/Blueprint.h"
 
+#include "MeatloadCompat.h"
+#if MEATLOAD_UE5
 #include UE_INLINE_GENERATED_CPP_BY_NAME(MeatloadLibrary)
+#endif
 
 bool UMeatloadLibrary::MakeUncookedBlueprintCopy(const FString& SourcePath, const FString& DestPackageName, bool bSave, FString& OutBlueprintPath, FString& OutError)
 {

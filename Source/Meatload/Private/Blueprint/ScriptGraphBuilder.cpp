@@ -2,7 +2,10 @@
 
 #include "Blueprint/ScriptGraphBuilder.h"
 
+#include "MeatloadCompat.h"
+#if MEATLOAD_UE5
 #include "BlueprintTypePromotion.h"
+#endif
 #include "EdGraphSchema_K2.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
@@ -43,7 +46,9 @@
 #include "Kismet/BlueprintAsyncActionBase.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "K2Node_Message.h"
+#if MEATLOAD_UE5
 #include "K2Node_PromotableOperator.h"
+#endif
 #include "K2Node_RemoveDelegate.h"
 #include "K2Node_Select.h"
 #include "K2Node_Self.h"
@@ -271,7 +276,11 @@ namespace
 		switch (Expr.TextType)
 		{
 		case EBlueprintTextLiteralType::LocalizedText:
+#if MEATLOAD_UE5
 			return FText::AsLocalizable_Advanced(*Expr.TextNamespace, *Expr.TextKey, Expr.String);
+#else
+			return FInternationalization::ForUseOnlyByLocMacroAndGraphNodeTextLiterals_CreateText(*Expr.String, *Expr.TextNamespace, *Expr.TextKey);
+#endif
 		case EBlueprintTextLiteralType::InvariantText:
 			return FText::AsCultureInvariant(Expr.String);
 		case EBlueprintTextLiteralType::LiteralString:
@@ -370,11 +379,13 @@ namespace
 				*(FVector*)Dest = Expr.Vector;
 				return true;
 			}
+#if MEATLOAD_UE5
 			if (Expr.Token == EX_Vector3fConst && Struct == TVariantStructure<FVector3f>::Get())
 			{
 				*(FVector3f*)Dest = FVector3f(Expr.Vector);
 				return true;
 			}
+#endif
 			if (Expr.Token == EX_RotationConst && Struct == TBaseStructure<FRotator>::Get())
 			{
 				*(FRotator*)Dest = Expr.Rotator;
@@ -451,10 +462,12 @@ namespace
 	TSubclassOf<UK2Node_CallFunction> GetCallNodeClass(const UFunction* Function)
 	{
 		const bool bIsPure = Function->HasAllFunctionFlags(FUNC_BlueprintPure);
+#if MEATLOAD_UE5
 		if (TypePromoDebug::IsTypePromoEnabled() && FTypePromotion::IsFunctionPromotionReady(Function))
 		{
 			return UK2Node_PromotableOperator::StaticClass();
 		}
+#endif
 		if (bIsPure && Function->HasMetaData(FBlueprintMetadata::MD_CommutativeAssociativeBinaryOperator))
 		{
 			return UK2Node_CommutativeAssociativeBinaryOperator::StaticClass();
@@ -1068,10 +1081,27 @@ namespace
 		template<typename NodeType>
 		NodeType* NewNode(TFunctionRef<void(NodeType*)> Init, TSubclassOf<NodeType> NodeClass = NodeType::StaticClass())
 		{
+#if MEATLOAD_UE5
 			FGraphNodeCreator<NodeType> Creator(*Graph);
 			NodeType* Node = Creator.CreateNode(false, NodeClass);
 			Init(Node);
 			Creator.Finalize();
+#else
+			// UE4's FGraphNodeCreator can't create a subclass and UEdGraph::CreateNode is protected; same steps as both
+			NodeType* Node = NewObject<NodeType>(Graph, NodeClass, NAME_None, RF_Transactional);
+			if (Graph->HasAnyFlags(RF_Transient))
+			{
+				Node->SetFlags(RF_Transient);
+			}
+			Graph->AddNode(Node, false, false);
+			Init(Node);
+			Node->CreateNewGuid();
+			Node->PostPlacedNewNode();
+			if (Node->Pins.Num() == 0)
+			{
+				Node->AllocateDefaultPins();
+			}
+#endif
 			CreatedNodes.Add(Node);
 			return Node;
 		}
@@ -1143,7 +1173,11 @@ namespace
 				{
 					Text = LexToString(bFloatToken ? (int64)Literal.Double : Literal.Int);
 				}
+#if MEATLOAD_UE5
 				else if (Category == UEdGraphSchema_K2::PC_Real)
+#else
+				else if (Category == UEdGraphSchema_K2::PC_Float)
+#endif
 				{
 					Text = FString::SanitizeFloat(bFloatToken ? Literal.Double : (double)Literal.Int);
 				}
@@ -1487,7 +1521,7 @@ namespace
 				// The compiler inlines one Get node into every statement that reads it
 				const FKExprPtr& ArrayExpr = StripImplicit(Expr->Children[0]);
 				const FKExprPtr& IndexExpr = StripImplicit(Expr->Children[1]);
-				const bool bReusable = ArrayExpr->IsVariable() && IndexExpr->Children.IsEmpty() && (IndexExpr->IsVariable() || IndexExpr->IsLiteral());
+				const bool bReusable = ArrayExpr->IsVariable() && (IndexExpr->Children.Num() == 0) && (IndexExpr->IsVariable() || IndexExpr->IsLiteral());
 				const FString Key = bReusable ? ArrayExpr->GetVariableName().ToString() + TEXT("|") + IndexExpr->Describe() : FString();
 				if (UK2Node_GetArrayItem** Existing = Key.IsEmpty() ? nullptr : ArrayGets.Find(Key))
 				{
@@ -1664,7 +1698,7 @@ namespace
 			}
 			// The broken value's own type: a member can be inherited, like FPlane's X from FVector
 			const FStructProperty* SourceProp = CastField<FStructProperty>(GetExprProperty(Expr.Children[0]));
-			UScriptStruct* Struct = SourceProp ? SourceProp->Struct.Get() : Cast<UScriptStruct>(Expr.Property->GetOwnerStruct());
+			UScriptStruct* Struct = SourceProp ? static_cast<UScriptStruct*>(SourceProp->Struct) : Cast<UScriptStruct>(Expr.Property->GetOwnerStruct());
 			if (!Struct)
 			{
 				return nullptr;
@@ -1999,7 +2033,7 @@ namespace
 					return false;
 				}
 				Out.ExecIn = CallNode->GetExecPin();
-				Out.ExecOut = CallNode->GetThenPin();
+				Out.ExecOut = UE::MeatloadCompat::GetThenPin(CallNode);
 				if (!Out.ExecIn)
 				{
 					Out.ExecIn = FindExpandedExecInput(*CallExpr, Context, CallNode);
@@ -2096,7 +2130,7 @@ namespace
 				}
 			}
 			Out.ExecIn = Node->GetExecPin();
-			Out.ExecOut = Node->GetThenPin();
+			Out.ExecOut = UE::MeatloadCompat::GetThenPin(Node);
 			return true;
 		}
 
@@ -2272,7 +2306,26 @@ namespace
 				Node = NewNode<UK2Node_SwitchEnum>([Enum, bRealDefault](UK2Node_SwitchEnum* N)
 				{
 					N->bHasDefaultPin = bRealDefault;
+#if MEATLOAD_UE5
 					N->SetEnum(Enum);
+#else
+					// UK2Node_SwitchEnum::SetEnum isn't exported in UE4 (MinimalAPI); same steps, on its public members
+					N->Enum = Enum;
+					N->EnumEntries.Empty();
+					N->EnumFriendlyNames.Empty();
+					if (Enum)
+					{
+						Enum->ConditionalPostLoad();
+						for (int32 EnumIndex = 0; EnumIndex < Enum->NumEnums() - 1; ++EnumIndex)
+						{
+							if (!Enum->HasMetaData(TEXT("Hidden"), EnumIndex) && !Enum->HasMetaData(TEXT("Spacer"), EnumIndex))
+							{
+								N->EnumEntries.Add(FName(*Enum->GetNameStringByIndex(EnumIndex)));
+								N->EnumFriendlyNames.Add(Enum->GetDisplayNameTextByIndex(EnumIndex));
+							}
+						}
+					}
+#endif
 				});
 			}
 			if (!Node)
@@ -2502,10 +2555,12 @@ namespace
 			{
 				Out.NodeClass = UK2Node_LoadAssetClass::StaticClass();
 			}
+#if MEATLOAD_UE5
 			else if (Name == GET_FUNCTION_NAME_CHECKED(UKismetSystemLibrary, LoadAssets))
 			{
 				Out.NodeClass = UK2Node_LoadAssets::StaticClass();
 			}
+#endif
 			else
 			{
 				return false;
@@ -2608,11 +2663,37 @@ namespace
 			return Node;
 		}
 
+		// UE5 has UK2Node_AsyncAction::InitializeProxyFromFunction, UE4 sets the protected proxy fields the same way its node spawner does
+#if MEATLOAD_UE5
+		static void InitializeAsyncActionProxy(UK2Node_AsyncAction* Node, const UFunction* Factory)
+		{
+			Node->InitializeProxyFromFunction(Factory);
+		}
+#else
+		struct FAsyncActionAccess : public UK2Node_AsyncAction
+		{
+			static void Initialize(UK2Node_AsyncAction* Node, const UFunction* Factory)
+			{
+				FAsyncActionAccess* Access = static_cast<FAsyncActionAccess*>(Node);
+				Access->ProxyFactoryFunctionName = Factory->GetFName();
+				Access->ProxyFactoryClass = Factory->GetOuterUClass();
+				if (const FObjectProperty* ReturnProp = CastField<FObjectProperty>(Factory->GetReturnProperty()))
+				{
+					Access->ProxyClass = ReturnProp->PropertyClass;
+				}
+			}
+		};
+		static void InitializeAsyncActionProxy(UK2Node_AsyncAction* Node, const UFunction* Factory)
+		{
+			FAsyncActionAccess::Initialize(Node, Factory);
+		}
+#endif
+
 		UK2Node* BuildAsync(const FAsyncMatch& Match)
 		{
 			const UFunction* Factory = Match.Factory;
 			UK2Node* Node = Match.NodeClass == UK2Node_AsyncAction::StaticClass()
-				? NewNode<UK2Node_AsyncAction>([Factory](UK2Node_AsyncAction* N) { N->InitializeProxyFromFunction(Factory); })
+				? NewNode<UK2Node_AsyncAction>([Factory](UK2Node_AsyncAction* N) { InitializeAsyncActionProxy(N, Factory); })
 				: NewNode<UK2Node>([](UK2Node*) {}, Match.NodeClass);
 			int32 ArgIndex = 0;
 			for (TFieldIterator<FProperty> It(Factory); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
@@ -2678,13 +2759,13 @@ namespace
 					ConnectInput(Node->GetValuePin(), Value, Target->Property);
 				}
 				Out.ExecIn = Node->GetExecPin();
-				Out.ExecOut = Node->GetThenPin();
+				Out.ExecOut = UE::MeatloadCompat::GetThenPin(Node);
 				return true;
 			}
 			if (UK2Node_Variable* Node = BuildVariableSet(Target, Value))
 			{
 				Out.ExecIn = Node->GetExecPin();
-				Out.ExecOut = Node->GetThenPin();
+				Out.ExecOut = UE::MeatloadCompat::GetThenPin(Node);
 				return true;
 			}
 			Warn(FString::Printf(TEXT("unsupported assignment to %s at %d"), *Target->Describe(), Target->Offset));
@@ -2853,7 +2934,7 @@ namespace
 					}
 					if (Statements.IsValidIndex(Index + 1))
 					{
-						LinkExec(Branch->GetThenPin(), Statements[Index + 1]->Offset);
+						LinkExec(UE::MeatloadCompat::GetThenPin(Branch), Statements[Index + 1]->Offset);
 					}
 					if (Token == EX_JumpIfNot)
 					{
@@ -2874,10 +2955,10 @@ namespace
 						Arrive(AsyncNode->GetExecPin());
 						if (Async.NextIndex == INDEX_NONE)
 						{
-							LinkExec(AsyncNode->GetThenPin(), Async.ThenOffset);
+							LinkExec(UE::MeatloadCompat::GetThenPin(AsyncNode), Async.ThenOffset);
 							return;
 						}
-						From = AsyncNode->GetThenPin();
+						From = UE::MeatloadCompat::GetThenPin(AsyncNode);
 						Index = Async.NextIndex;
 						continue;
 					}
@@ -2962,7 +3043,7 @@ namespace
 					if (UK2Node_CallFunction* Message = BuildMessage(Index, MessageNext))
 					{
 						Arrive(Message->GetExecPin());
-						From = Message->GetThenPin();
+						From = UE::MeatloadCompat::GetThenPin(Message);
 						Index = MessageNext;
 						continue;
 					}

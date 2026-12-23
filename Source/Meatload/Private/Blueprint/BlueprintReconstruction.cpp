@@ -9,9 +9,13 @@
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "HAL/FileManager.h"
+#include "MeatloadCompat.h"
+#include "Misc/FeedbackContext.h"
+#if MEATLOAD_UE5
 #include "IO/IoChunkId.h"
 #include "IO/IoDispatcher.h"
 #include "IO/PackageId.h"
+#endif
 #include "Blueprint/StructureCopy.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
@@ -57,8 +61,13 @@ namespace
 		{
 			return true;
 		}
+#if MEATLOAD_UE5
 		return FIoDispatcher::IsInitialized()
 			&& FIoDispatcher::Get().DoesChunkExist(CreatePackageDataChunkId(FPackageId::FromName(FName(*PackageName))));
+#else
+		// UE4 cooked content comes from legacy paks, which the FileExists checks above already see
+		return false;
+#endif
 	}
 }
 
@@ -154,10 +163,14 @@ bool SaveAssetPackage(UObject* Asset, FString& OutError)
 	}
 
 	const FString Filename = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
+#if MEATLOAD_UE5
 	FSavePackageArgs Args;
 	Args.TopLevelFlags = RF_Public | RF_Standalone;
 	Args.Error = GWarn;
 	if (!UPackage::SavePackage(Package, Asset, *Filename, Args))
+#else
+	if (!UPackage::SavePackage(Package, Asset, RF_Public | RF_Standalone, *Filename, GWarn))
+#endif
 	{
 		OutError = FString::Printf(TEXT("Failed to save '%s' to '%s'"), *Package->GetName(), *Filename);
 		return false;

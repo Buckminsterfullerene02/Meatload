@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "UObject/Script.h"
+#include "MeatloadCompat.h"
 
 class FProperty;
 class UFunction;

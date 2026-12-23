@@ -1,6 +1,7 @@
 // Rebuilds a cooked blueprint's structure (components, variables, defaults, interfaces, function and event stubs) onto a new editable blueprint
 
 #include "Blueprint/StructureCopy.h"
+#include "MeatloadCompat.h"
 
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
@@ -42,7 +43,9 @@ void CopyObjectValues(UObject* Source, UObject* Dest)
 	UEngine::FCopyPropertiesForUnrelatedObjectsParams Params;
 	Params.bDoDelta = false;
 	Params.bClearReferences = false;
+#if MEATLOAD_UE5
 	Params.bReplaceInternalReferenceUponRead = true;
+#endif
 	Params.bNotifyObjectReplacement = false;
 
 	UEngine::CopyPropertiesForUnrelatedObjects(Source, Dest, Params);
@@ -150,7 +153,11 @@ namespace
 			{
 				continue;
 			}
+#if MEATLOAD_UE5
 			FBlueprintEditorUtils::ImplementNewInterface(NewBP, InterfaceClass->GetClassPathName());
+#else
+			FBlueprintEditorUtils::ImplementNewInterface(NewBP, InterfaceClass->GetFName());
+#endif
 		}
 	}
 		
@@ -229,7 +236,11 @@ namespace
 					Track.SetTrackName(SourceTrack.GetTrackName(), New);
 					if (!Track.bIsExternalCurve && Track.*CurveMember)
 					{
+#if MEATLOAD_UE5
 						Track.*CurveMember = DuplicateObject((Track.*CurveMember).Get(), NewBP);
+#else
+						Track.*CurveMember = DuplicateObject(Track.*CurveMember, NewBP);
+#endif
 					}
 					const int32 Index = NewTracks.Add(Track);
 					New->AddDisplayTrack(FTTTrackId(TrackType, Index));

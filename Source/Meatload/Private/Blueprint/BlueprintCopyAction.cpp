@@ -17,7 +17,7 @@
 #include "Dialogs/DlgPickAssetPath.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Editor.h"
-#include "Styling/AppStyle.h"
+#include "MeatloadCompat.h"
 #include "Misc/DelayedAutoRegister.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/PackageName.h"
@@ -30,12 +30,12 @@ namespace CompiledBlueprintCopyAction
 {
 	static bool IsCompiledBlueprintAsset(const FAssetData& AssetData)
 	{
-		if (!AssetData.IsValid() || (AssetData.PackageFlags & PKG_Cooked) == 0)
+		if (!AssetData.IsValid() || !UE::MeatloadCompat::IsCookedPackageFlags(AssetData.PackageFlags))
 		{
 			return false;
 		}
-		return AssetData.AssetClassPath == UBlueprint::StaticClass()->GetClassPathName()
-			|| AssetData.AssetClassPath == UBlueprintGeneratedClass::StaticClass()->GetClassPathName();
+		return UE::MeatloadCompat::IsAssetClass(AssetData, UBlueprint::StaticClass())
+			|| UE::MeatloadCompat::IsAssetClass(AssetData, UBlueprintGeneratedClass::StaticClass());
 	}
 
 	static UBlueprintGeneratedClass* ResolveBlueprintClass(const FAssetData& AssetData)
@@ -58,13 +58,13 @@ namespace CompiledBlueprintCopyAction
 
 	static void Execute(const FToolMenuContext& InContext)
 	{
-		const UContentBrowserAssetContextMenuContext* Context = UContentBrowserAssetContextMenuContext::FindContextWithAssets(InContext);
-		if (!Context || Context->SelectedAssets.Num() != 1)
+		const TArray<FAssetData> SelectedAssets = UE::MeatloadCompat::GetSelectedAssets(InContext);
+		if (SelectedAssets.Num() != 1)
 		{
 			return;
 		}
 
-		const FAssetData& AssetData = Context->SelectedAssets[0];
+		const FAssetData& AssetData = SelectedAssets[0];
 
 		UBlueprintGeneratedClass* SourceBPGC = ResolveBlueprintClass(AssetData);
 		if (!SourceBPGC)
@@ -120,7 +120,7 @@ namespace CompiledBlueprintCopyAction
 
 	static void RegisterMenuForClass(UClass* AssetClass)
 	{
-		UToolMenu* Menu = UE::ContentBrowser::ExtendToolMenu_AssetContextMenu(AssetClass);
+		UToolMenu* Menu = UE::MeatloadCompat::ExtendAssetContextMenu(AssetClass);
 		if (!Menu)
 		{
 			return;
@@ -129,8 +129,8 @@ namespace CompiledBlueprintCopyAction
 		FToolMenuSection& Section = Menu->FindOrAddSection("GetAssetActions");
 		Section.AddDynamicEntry("MeatloadMakeUncookedBlueprintCopyDynamic", FNewToolMenuSectionDelegate::CreateLambda([](FToolMenuSection& InSection)
 		{
-			const UContentBrowserAssetContextMenuContext* Context = UContentBrowserAssetContextMenuContext::FindContextWithAssets(InSection);
-			if (!Context || Context->SelectedAssets.Num() != 1 || !IsCompiledBlueprintAsset(Context->SelectedAssets[0]))
+			const TArray<FAssetData> SelectedAssets = UE::MeatloadCompat::GetSelectedAssets(InSection);
+			if (SelectedAssets.Num() != 1 || !IsCompiledBlueprintAsset(SelectedAssets[0]))
 			{
 				return;
 			}
@@ -142,7 +142,7 @@ namespace CompiledBlueprintCopyAction
 				"MakeUncookedBlueprintCopy",
 				LOCTEXT("MakeUncookedBlueprintCopy", "Make Uncooked Blueprint Copy"),
 				LOCTEXT("MakeUncookedBlueprintCopyTooltip", "Create a new editable, uncooked blueprint that is a sibling of this cooked one (same parent class) with a copy of its component tree, variables, default values, interfaces and functions and events, with their graphs rebuilt from the cooked bytecode."),
-				FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Duplicate"),
+				FSlateIcon(MEATLOAD_APP_STYLE_NAME, MEATLOAD_DUPLICATE_ICON),
 				UIAction);
 		}));
 	}

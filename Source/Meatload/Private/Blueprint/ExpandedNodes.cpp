@@ -1,6 +1,7 @@
 // Folds compiler node expansions in rebuilt graphs back into the editor nodes that produce them
 
 #include "Blueprint/ExpandedNodes.h"
+#include "MeatloadCompat.h"
 
 #include "Blueprint/WidgetBlueprintLibrary.h"
 #include "EdGraph/EdGraph.h"
@@ -52,7 +53,7 @@ namespace
 	{
 		UClass* NodeClass = nullptr;
 		FName ClassParam;
-		TArray<TPair<FName, FName>> PinMap;
+		TMap<FName, FName> PinMap;
 		const UClass* FinishOwner = nullptr;
 		FName FinishName;
 		bool bFinishRequired = false;
@@ -161,7 +162,7 @@ namespace
 		static UEdGraphNode* NextInChain(UEdGraphNode* Node)
 		{
 			UK2Node* K2Node = Cast<UK2Node>(Node);
-			UEdGraphPin* Then = K2Node ? K2Node->GetThenPin() : nullptr;
+			UEdGraphPin* Then = K2Node ? UE::MeatloadCompat::GetThenPin(K2Node) : nullptr;
 			if (!Then || Then->LinkedTo.Num() != 1)
 			{
 				return nullptr;
@@ -265,7 +266,7 @@ namespace
 				Transfer(Setter.Key->FindPin(TEXT("Value"), EGPD_Input), Node->FindPin(Setter.Value, EGPD_Input));
 			}
 			UK2Node* Tail = Finish ? Finish : CastChecked<UK2Node>(Last);
-			Transfer(Tail->GetThenPin(), Node->GetThenPin());
+			Transfer(UE::MeatloadCompat::GetThenPin(Tail), UE::MeatloadCompat::GetThenPin(Node));
 			if (Finish && Fold.bResultFromFinish)
 			{
 				Transfer(Finish->GetReturnValuePin(), Node->GetResultPin());
@@ -321,7 +322,10 @@ namespace
 					}
 				}
 				static const FName Conversions[] = {
-					GET_FUNCTION_NAME_CHECKED(UKismetMathLibrary, Conv_IntToInt64), GET_FUNCTION_NAME_CHECKED(UKismetMathLibrary, Conv_ByteToInt64),
+					GET_FUNCTION_NAME_CHECKED(UKismetMathLibrary, Conv_IntToInt64),
+#if MEATLOAD_UE5
+					GET_FUNCTION_NAME_CHECKED(UKismetMathLibrary, Conv_ByteToInt64),
+#endif
 					GET_FUNCTION_NAME_CHECKED(UKismetTextLibrary, Conv_BoolToText), GET_FUNCTION_NAME_CHECKED(UKismetTextLibrary, Conv_NameToText),
 					GET_FUNCTION_NAME_CHECKED(UKismetTextLibrary, Conv_StringToText), GET_FUNCTION_NAME_CHECKED(UKismetTextLibrary, Conv_ObjectToText) };
 				const UFunction* Converter = Source && Source->LinkedTo.Num() == 1 ? GetCalledFunction(Source->GetOwningNode()) : nullptr;
@@ -432,7 +436,7 @@ namespace
 		{
 			UEdGraphPin* NamePin = Call->FindPin(TEXT("TemplateName"), EGPD_Input);
 			const UBlueprint* Blueprint = FBlueprintEditorUtils::FindBlueprintForGraph(Graph);
-			UActorComponent* Template = NamePin && NamePin->LinkedTo.IsEmpty() && Blueprint ? Blueprint->FindTemplateByName(FName(*NamePin->DefaultValue)) : nullptr;
+			UActorComponent* Template = NamePin && NamePin->LinkedTo.Num() == 0 && Blueprint ? Blueprint->FindTemplateByName(FName(*NamePin->DefaultValue)) : nullptr;
 			if (!Template)
 			{
 				return false;
@@ -459,7 +463,7 @@ namespace
 				Finish->FindPin(TEXT("Component"), EGPD_Input)->BreakAllPinLinks();
 			}
 			Transfer(Call->GetExecPin(), Node->GetExecPin());
-			Transfer(Last->GetThenPin(), Node->GetThenPin());
+			Transfer(UE::MeatloadCompat::GetThenPin(Last), UE::MeatloadCompat::GetThenPin(Node));
 			Transfer(Result, Node->GetReturnValuePin());
 			// The node supplies the template's transform itself unless something is wired in
 			for (const FName PinName : { FName(TEXT("bManualAttachment")), FName(TEXT("RelativeTransform")) })
@@ -492,8 +496,8 @@ namespace
 			{
 				return false;
 			}
-			UClass* SubsystemClass = ClassPin->LinkedTo.IsEmpty() ? Cast<UClass>(ClassPin->DefaultObject) : nullptr;
-			if (ClassPin->LinkedTo.IsEmpty() && !SubsystemClass)
+			UClass* SubsystemClass = (ClassPin->LinkedTo.Num() == 0) ? Cast<UClass>(ClassPin->DefaultObject) : nullptr;
+			if (ClassPin->LinkedTo.Num() == 0 && !SubsystemClass)
 			{
 				return false;
 			}
@@ -523,7 +527,7 @@ namespace
 		{
 			UEdGraphPin* EnumPin = Call->FindPin(TEXT("Enum"), EGPD_Input);
 			UEdGraphPin* Value = Call->FindPin(TEXT("EnumeratorValue"), EGPD_Input);
-			UEnum* Enum = EnumPin && EnumPin->LinkedTo.IsEmpty() ? Cast<UEnum>(EnumPin->DefaultObject) : nullptr;
+			UEnum* Enum = EnumPin && EnumPin->LinkedTo.Num() == 0 ? Cast<UEnum>(EnumPin->DefaultObject) : nullptr;
 			if (!Enum || !Value || Value->LinkedTo.Num() != 1)
 			{
 				return false;
@@ -646,7 +650,10 @@ int32 FoldExpandedNodes(UEdGraph* Graph, TArray<UEdGraphNode*>& Nodes, TArray<FS
 			else if (Name == GET_FUNCTION_NAME_CHECKED(USubsystemBlueprintLibrary, GetGameInstanceSubsystem)
 				|| Name == GET_FUNCTION_NAME_CHECKED(USubsystemBlueprintLibrary, GetWorldSubsystem)
 				|| Name == GET_FUNCTION_NAME_CHECKED(USubsystemBlueprintLibrary, GetLocalPlayerSubsystem)
-				|| Name == GET_FUNCTION_NAME_CHECKED(USubsystemBlueprintLibrary, GetAudioEngineSubsystem))
+#if MEATLOAD_UE5
+				|| Name == GET_FUNCTION_NAME_CHECKED(USubsystemBlueprintLibrary, GetAudioEngineSubsystem)
+#endif
+				)
 			{
 				bFolded = Folder.FoldSubsystem(Call, TEXT("/Script/BlueprintGraph.K2Node_GetSubsystem"), TEXT("ContextObject"));
 			}

@@ -1,6 +1,7 @@
 // Exports a canonical JSON snapshot of a blueprint, reduced to what survives cooking, for comparing a rebuilt blueprint to its source
 
 #include "Blueprint/BlueprintReconstruction.h"
+#include "MeatloadCompat.h"
 
 #include "Blueprint/GraphLayout.h"
 #include "K2Node_CreateDelegate.h"
@@ -269,7 +270,7 @@ namespace
 		if (const UK2Node_Event* Event = Cast<UK2Node_Event>(Node))
 		{
 			// Override events are named by the class that declares the overridden function
-			if (const UFunction* Signature = Event->FindEventSignatureFunction())
+			if (const UFunction* Signature = const_cast<UK2Node_Event*>(Event)->FindEventSignatureFunction())
 			{
 				while (const UFunction* Overridden = Signature->GetSuperFunction())
 				{
@@ -358,10 +359,10 @@ namespace
 	{
 		TArray<FString> Parts;
 		const TPair<EFunctionFlags, const TCHAR*> Flags[] = {
-			{ FUNC_BlueprintPure, TEXT("pure") }, { FUNC_Const, TEXT("const") }, { FUNC_Static, TEXT("static") },
-			{ FUNC_BlueprintEvent, TEXT("event") }, { FUNC_Net, TEXT("net") }, { FUNC_NetMulticast, TEXT("multicast") },
-			{ FUNC_NetServer, TEXT("server") }, { FUNC_NetClient, TEXT("client") }, { FUNC_NetReliable, TEXT("reliable") },
-			{ FUNC_Protected, TEXT("protected") }, { FUNC_Private, TEXT("private") }, { FUNC_Delegate, TEXT("delegate") } };
+			MakeTuple(FUNC_BlueprintPure, TEXT("pure")), MakeTuple(FUNC_Const, TEXT("const")), MakeTuple(FUNC_Static, TEXT("static")),
+			MakeTuple(FUNC_BlueprintEvent, TEXT("event")), MakeTuple(FUNC_Net, TEXT("net")), MakeTuple(FUNC_NetMulticast, TEXT("multicast")),
+			MakeTuple(FUNC_NetServer, TEXT("server")), MakeTuple(FUNC_NetClient, TEXT("client")), MakeTuple(FUNC_NetReliable, TEXT("reliable")),
+			MakeTuple(FUNC_Protected, TEXT("protected")), MakeTuple(FUNC_Private, TEXT("private")), MakeTuple(FUNC_Delegate, TEXT("delegate")) };
 		for (const TPair<EFunctionFlags, const TCHAR*>& Flag : Flags)
 		{
 			if (Function->HasAnyFunctionFlags(Flag.Key))

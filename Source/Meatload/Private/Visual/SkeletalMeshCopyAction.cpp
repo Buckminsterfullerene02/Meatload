@@ -1,4 +1,8 @@
 // Add a new asset action on cooked skeletal meshes to rebuild them from render data into a new, uncooked, editable skeletal mesh
+// UE5 goes through a mesh description, UE4 through skeletal mesh import data (which can also carry the morph targets)
+
+#include "Visual/VisualAssetCopy.h"
+#include "MeatloadCompat.h"
 
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkeletalMeshSocket.h"
@@ -6,10 +10,15 @@
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "Rendering/SkeletalMeshLODRenderData.h"
+#if MEATLOAD_UE5
 #include "DynamicMesh/DynamicMesh3.h"
 #include "DynamicMeshToMeshDescription.h"
 #include "SkeletalMeshAttributes.h"
 #include "SkeletalMeshLODRenderDataToDynamicMesh.h"
+#else
+#include "Animation/MorphTarget.h"
+#include "Rendering/SkeletalMeshLODImporterData.h"
+#endif
 
 #include "ContentBrowserMenuContexts.h"
 #include "ToolMenus.h"
@@ -21,7 +30,7 @@
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Editor.h"
 #include "RenderingThread.h"
-#include "Styling/AppStyle.h"
+#include "Misc/App.h"
 #include "Misc/DelayedAutoRegister.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/PackageName.h"
@@ -37,24 +46,40 @@ namespace CookedSkeletalMeshCopyAction
 	static bool IsCookedSkeletalMeshAsset(const FAssetData& AssetData)
 	{
 		return AssetData.IsValid()
-			&& (AssetData.PackageFlags & PKG_Cooked) != 0
-			&& AssetData.AssetClassPath == USkeletalMesh::StaticClass()->GetClassPathName();
+			&& UE::MeatloadCompat::IsCookedPackageFlags(AssetData.PackageFlags)
+			&& UE::MeatloadCompat::IsAssetClass(AssetData, USkeletalMesh::StaticClass());
 	}
 
 	// Streams in every LOD the cooked mesh has on disk, so lower LODs have render data to copy
 	static void StreamInAllLODs(USkeletalMesh* Mesh)
 	{
+#if !MEATLOAD_UE5
+		// Without rendering (commandlets) the render resources never initialize and the wait would not end
+		if (!FApp::CanEverRender())
+		{
+			return;
+		}
+#endif
 		Mesh->WaitForPendingInitOrStreaming();
+#if MEATLOAD_UE5
 		const FStreamableRenderResourceState State = Mesh->GetStreamableResourceState();
 		if (State.bSupportsStreaming && State.NumResidentLODs < State.MaxNumLODs)
 		{
 			Mesh->StreamIn(State.MaxNumLODs, /*bHighPrio=*/true);
 			Mesh->WaitForPendingInitOrStreaming();
 		}
+#endif
+		// The UE4 editor loads every cooked LOD up front (streaming one in would look for it in the DDC)
 	}
 
-	static bool HasCopyableGeometry(const FSkeletalMeshLODRenderData& LODData)
+	static bool HasCopyableGeometry(FSkeletalMeshLODRenderData& LODData)
 	{
+#if !MEATLOAD_UE5
+		if (LODData.bIsCookedOut || !LODData.SkinWeightVertexBuffer.GetNeedsCPUAccess())
+		{
+			return false;
+		}
+#endif
 		return LODData.StaticVertexBuffers.PositionVertexBuffer.GetNumVertices() > 0
 			&& LODData.StaticVertexBuffers.StaticMeshVertexBuffer.GetAllowCPUAccess()
 			&& LODData.MultiSizeIndexContainer.IsIndexBufferValid();
@@ -76,6 +101,19 @@ namespace CookedSkeletalMeshCopyAction
 				Material.ImportedMaterialSlotName = Material.MaterialSlotName;
 			}
 		}
+#if !MEATLOAD_UE5
+		// The UE4 build finds a face's slot by the first matching imported name, so duplicates would merge slots
+		TSet<FName> ImportedNames;
+		for (int32 Index = 0; Index < Materials.Num(); ++Index)
+		{
+			FName& ImportedName = Materials[Index].ImportedMaterialSlotName;
+			while (ImportedNames.Contains(ImportedName))
+			{
+				ImportedName = *FString::Printf(TEXT("%s_%d"), *ImportedName.ToString(), Index);
+			}
+			ImportedNames.Add(ImportedName);
+		}
+#endif
 		return Materials;
 	}
 
@@ -92,13 +130,21 @@ namespace CookedSkeletalMeshCopyAction
 		Target->SetDefaultAnimatingRig(Source->GetDefaultAnimatingRig());
 		Target->SetPositiveBoundsExtension(Source->GetPositiveBoundsExtension());
 		Target->SetNegativeBoundsExtension(Source->GetNegativeBoundsExtension());
+#if MEATLOAD_UE5
 		Target->NaniteSettings = Source->NaniteSettings;
+#else
+		Target->SetImportedBounds(Source->GetImportedBounds());
+#endif
 
 		for (const USkeletalMeshSocket* Socket : Source->GetMeshOnlySocketList())
 		{
 			if (Socket)
 			{
+#if MEATLOAD_UE5
 				Target->AddSocket(DuplicateObject<USkeletalMeshSocket>(Socket, Target), /*bAddToSkeleton=*/false);
+#else
+				Target->GetMeshOnlySocketList().Add(DuplicateObject<USkeletalMeshSocket>(Socket, Target));
+#endif
 			}
 		}
 	}
@@ -110,7 +156,10 @@ namespace CookedSkeletalMeshCopyAction
 		{
 			Info.ScreenSize = SourceInfo->ScreenSize;
 			Info.LODHysteresis = SourceInfo->LODHysteresis;
+#if MEATLOAD_UE5
+			// On UE4 CopyLOD applies the map to the faces, since rebuilding can reorder the sections it is indexed by
 			Info.LODMaterialMap = SourceInfo->LODMaterialMap;
+#endif
 			Info.bAllowCPUAccess = SourceInfo->bAllowCPUAccess;
 			Info.bSupportUniformlyDistributedSampling = SourceInfo->bSupportUniformlyDistributedSampling;
 			Info.SkinCacheUsage = SourceInfo->SkinCacheUsage;
@@ -128,7 +177,8 @@ namespace CookedSkeletalMeshCopyAction
 		return Info;
 	}
 
-	static bool CopyLOD(USkeletalMesh* Source, const FSkeletalMeshLODRenderData& LODData, USkeletalMesh* Target, int32 NewLODIndex)
+#if MEATLOAD_UE5
+	static bool CopyLOD(USkeletalMesh* Source, int32 SourceLODIndex, const FSkeletalMeshLODRenderData& LODData, USkeletalMesh* Target, int32 NewLODIndex)
 	{
 		using namespace UE::Geometry;
 
@@ -165,29 +215,187 @@ namespace CookedSkeletalMeshCopyAction
 
 		return Target->CommitMeshDescription(NewLODIndex);
 	}
-
-	static void Execute(const FToolMenuContext& InContext)
+#else
+	// Converts one LOD's render buffers into import data. Points match render vertices one to one, so morph deltas keep their indices
+	static bool MakeImportData(const USkeletalMesh* Source, int32 SourceLODIndex, const FSkeletalMeshLODRenderData& LODData, const TArray<FSkeletalMaterial>& Materials, FSkeletalMeshImportData& Out)
 	{
-		const UContentBrowserAssetContextMenuContext* Context = UContentBrowserAssetContextMenuContext::FindContextWithAssets(InContext);
-		if (!Context || Context->SelectedAssets.Num() != 1)
+		const FPositionVertexBuffer& Positions = LODData.StaticVertexBuffers.PositionVertexBuffer;
+		const FStaticMeshVertexBuffer& Vertices = LODData.StaticVertexBuffers.StaticMeshVertexBuffer;
+		const FColorVertexBuffer& Colors = LODData.StaticVertexBuffers.ColorVertexBuffer;
+		const FSkinWeightVertexBuffer& SkinWeights = LODData.SkinWeightVertexBuffer;
+		const FReferenceSkeleton& RefSkeleton = Source->GetRefSkeleton();
+		const uint32 NumVertices = Positions.GetNumVertices();
+		const uint32 NumTexCoords = FMath::Min<uint32>(Vertices.GetNumTexCoords(), MAX_TEXCOORDS);
+		if (Vertices.GetNumVertices() != NumVertices || SkinWeights.GetNumVertices() != NumVertices)
 		{
-			return;
+			return false;
 		}
 
-		const FAssetData& AssetData = Context->SelectedAssets[0];
-		USkeletalMesh* Source = Cast<USkeletalMesh>(AssetData.GetAsset());
-		if (!Source)
+		TArray<uint32> Indices;
+		LODData.MultiSizeIndexContainer.GetIndexBuffer(Indices);
+
+		Out.NumTexCoords = NumTexCoords;
+		Out.bHasNormals = true;
+		Out.bHasTangents = true;
+		Out.bHasVertexColors = Colors.GetNumVertices() == NumVertices;
+
+		for (const FSkeletalMaterial& Material : Materials)
 		{
-			FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("NotASkeletalMesh", "That asset is not a skeletal mesh."));
-			return;
+			SkeletalMeshImportData::FMaterial& ImportedMaterial = Out.Materials.AddDefaulted_GetRef();
+			ImportedMaterial.Material = Material.MaterialInterface;
+			ImportedMaterial.MaterialImportName = Material.ImportedMaterialSlotName.ToString();
 		}
 
+		for (int32 BoneIndex = 0; BoneIndex < RefSkeleton.GetRawBoneNum(); ++BoneIndex)
+		{
+			const FMeshBoneInfo& BoneInfo = RefSkeleton.GetRawRefBoneInfo()[BoneIndex];
+			SkeletalMeshImportData::FBone& Bone = Out.RefBonesBinary.AddZeroed_GetRef();
+			Bone.Name = BoneInfo.Name.ToString();
+			Bone.ParentIndex = BoneInfo.ParentIndex;
+			Bone.BonePos.Transform = RefSkeleton.GetRawRefBonePose()[BoneIndex];
+			if (Out.RefBonesBinary.IsValidIndex(BoneInfo.ParentIndex))
+			{
+				++Out.RefBonesBinary[BoneInfo.ParentIndex].NumChildren;
+			}
+		}
+
+		Out.Points.Reserve(NumVertices);
+		Out.PointToRawMap.Reserve(NumVertices);
+		for (uint32 VertexIndex = 0; VertexIndex < NumVertices; ++VertexIndex)
+		{
+			Out.Points.Add(Positions.VertexPosition(VertexIndex));
+			Out.PointToRawMap.Add(VertexIndex);
+		}
+
+		const FSkeletalMeshLODInfo* LODInfo = Source->GetLODInfo(SourceLODIndex);
+		Out.Wedges.Reserve(Indices.Num());
+		Out.Faces.Reserve(Indices.Num() / 3);
+		for (int32 SectionIndex = 0; SectionIndex < LODData.RenderSections.Num(); ++SectionIndex)
+		{
+			const FSkelMeshRenderSection& Section = LODData.RenderSections[SectionIndex];
+			if (uint64(Section.BaseIndex) + uint64(Section.NumTriangles) * 3 > uint64(Indices.Num())
+				|| uint64(Section.BaseVertexIndex) + Section.NumVertices > NumVertices)
+			{
+				return false;
+			}
+
+			int32 MaterialIndex = Section.MaterialIndex;
+			if (LODInfo && LODInfo->LODMaterialMap.IsValidIndex(SectionIndex) && Materials.IsValidIndex(LODInfo->LODMaterialMap[SectionIndex]))
+			{
+				MaterialIndex = LODInfo->LODMaterialMap[SectionIndex];
+			}
+			Out.MaxMaterialIndex = FMath::Max<uint32>(Out.MaxMaterialIndex, MaterialIndex);
+
+			for (uint32 VertexIndex = Section.BaseVertexIndex; VertexIndex < Section.BaseVertexIndex + Section.NumVertices; ++VertexIndex)
+			{
+				for (uint32 InfluenceIndex = 0; InfluenceIndex < SkinWeights.GetMaxBoneInfluences(); ++InfluenceIndex)
+				{
+					const uint8 Weight = SkinWeights.GetBoneWeight(VertexIndex, InfluenceIndex);
+					if (Weight == 0)
+					{
+						continue;
+					}
+					const int32 SectionBoneIndex = SkinWeights.GetBoneIndex(VertexIndex, InfluenceIndex);
+					if (!Section.BoneMap.IsValidIndex(SectionBoneIndex))
+					{
+						return false;
+					}
+					SkeletalMeshImportData::FRawBoneInfluence& Influence = Out.Influences.AddDefaulted_GetRef();
+					Influence.Weight = Weight / 255.0f;
+					Influence.VertexIndex = VertexIndex;
+					Influence.BoneIndex = Section.BoneMap[SectionBoneIndex];
+				}
+			}
+
+			for (uint32 TriangleIndex = 0; TriangleIndex < Section.NumTriangles; ++TriangleIndex)
+			{
+				SkeletalMeshImportData::FTriangle& Face = Out.Faces.AddZeroed_GetRef();
+				Face.MatIndex = MaterialIndex;
+				Face.SmoothingGroups = 1;
+				for (int32 Corner = 0; Corner < 3; ++Corner)
+				{
+					const uint32 VertexIndex = Indices[Section.BaseIndex + TriangleIndex * 3 + Corner];
+					if (VertexIndex >= NumVertices)
+					{
+						return false;
+					}
+					SkeletalMeshImportData::FVertex Wedge;
+					Wedge.VertexIndex = VertexIndex;
+					Wedge.MatIndex = MaterialIndex;
+					Wedge.Color = Out.bHasVertexColors ? Colors.VertexColor(VertexIndex) : FColor::White;
+					for (uint32 UVIndex = 0; UVIndex < NumTexCoords; ++UVIndex)
+					{
+						Wedge.UVs[UVIndex] = Vertices.GetVertexUV(VertexIndex, UVIndex);
+					}
+					Face.WedgeIndex[Corner] = Out.Wedges.Add(Wedge);
+					Face.TangentX[Corner] = Vertices.VertexTangentX(VertexIndex);
+					Face.TangentY[Corner] = Vertices.VertexTangentY(VertexIndex);
+					Face.TangentZ[Corner] = Vertices.VertexTangentZ(VertexIndex);
+				}
+			}
+		}
+
+		// The build walks influences vertex by vertex, strongest first
+		Out.Influences.Sort([](const SkeletalMeshImportData::FRawBoneInfluence& A, const SkeletalMeshImportData::FRawBoneInfluence& B)
+		{
+			return A.VertexIndex != B.VertexIndex ? A.VertexIndex < B.VertexIndex : A.Weight != B.Weight ? A.Weight > B.Weight : A.BoneIndex < B.BoneIndex;
+		});
+
+		// Shapes only store their moved points, in the order of the modified point set
+		for (UMorphTarget* MorphTarget : Source->GetMorphTargets())
+		{
+			if (!MorphTarget || !MorphTarget->MorphLODModels.IsValidIndex(SourceLODIndex) || MorphTarget->MorphLODModels[SourceLODIndex].Vertices.Num() == 0)
+			{
+				continue;
+			}
+			FSkeletalMeshImportData Shape;
+			TSet<uint32> ModifiedPoints;
+			for (const FMorphTargetDelta& Delta : MorphTarget->MorphLODModels[SourceLODIndex].Vertices)
+			{
+				if (Out.Points.IsValidIndex(Delta.SourceIdx) && !ModifiedPoints.Contains(Delta.SourceIdx))
+				{
+					ModifiedPoints.Add(Delta.SourceIdx);
+					Shape.Points.Add(Out.Points[Delta.SourceIdx] + Delta.PositionDelta);
+				}
+			}
+			Out.MorphTargets.Add(MoveTemp(Shape));
+			Out.MorphTargetModifiedPoints.Add(MoveTemp(ModifiedPoints));
+			Out.MorphTargetNames.Add(MorphTarget->GetName());
+		}
+		return Out.Faces.Num() > 0;
+	}
+
+	static bool CopyLOD(USkeletalMesh* Source, int32 SourceLODIndex, const FSkeletalMeshLODRenderData& LODData, USkeletalMesh* Target, int32 NewLODIndex)
+	{
+		FSkeletalMeshImportData ImportData;
+		if (!MakeImportData(Source, SourceLODIndex, LODData, Target->GetMaterials(), ImportData))
+		{
+			return false;
+		}
+
+		FSkeletalMeshBuildSettings& BuildSettings = Target->GetLODInfo(NewLODIndex)->BuildSettings;
+		BuildSettings.bRemoveDegenerates = false;
+		BuildSettings.bBuildAdjacencyBuffer = LODData.AdjacencyMultiSizeIndexContainer.IsIndexBufferValid();
+		BuildSettings.bUseFullPrecisionUVs = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.GetUseFullPrecisionUVs();
+		BuildSettings.bUseHighPrecisionTangentBasis = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.GetUseHighPrecisionTangentBasis();
+
+		FSkeletalMeshLODModel* LODModel = new FSkeletalMeshLODModel;
+		LODModel->NumTexCoords = FMath::Max<uint32>(ImportData.NumTexCoords, 1);
+		Target->GetImportedModel()->LODModels.Add(LODModel);
+		Target->SaveLODImportedData(NewLODIndex, ImportData);
+		Target->SetLODImportedDataVersions(NewLODIndex, ESkeletalMeshGeoImportVersions::LatestVersion, ESkeletalMeshSkinningImportVersions::LatestVersion);
+		return true;
+	}
+#endif
+
+	// Loads the source's render data and returns the LODs that have geometry to copy
+	static TArray<int32> FindCopyableLODs(USkeletalMesh* Source)
+	{
 		StreamInAllLODs(Source);
 		FlushRenderingCommands();
 
-		const FSkeletalMeshRenderData* RenderData = Source->GetResourceForRendering();
 		TArray<int32> SourceLODs;
-		if (RenderData)
+		if (FSkeletalMeshRenderData* RenderData = Source->GetResourceForRendering())
 		{
 			for (int32 LODIndex = 0; LODIndex < RenderData->LODRenderData.Num(); ++LODIndex)
 			{
@@ -197,9 +405,33 @@ namespace CookedSkeletalMeshCopyAction
 				}
 			}
 		}
-		if (SourceLODs.IsEmpty())
+		return SourceLODs;
+	}
+
+	static FText NoRenderDataError()
+	{
+		return LOCTEXT("NoRenderData", "This skeletal mesh has no loaded render data with CPU-readable geometry to copy.");
+	}
+
+	static void Execute(const FToolMenuContext& InContext)
+	{
+		const TArray<FAssetData> SelectedAssets = UE::MeatloadCompat::GetSelectedAssets(InContext);
+		if (SelectedAssets.Num() != 1)
 		{
-			FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("NoRenderData", "This skeletal mesh has no loaded render data with CPU-readable geometry to copy."));
+			return;
+		}
+
+		const FAssetData& AssetData = SelectedAssets[0];
+		USkeletalMesh* Source = Cast<USkeletalMesh>(AssetData.GetAsset());
+		if (!Source)
+		{
+			FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("NotASkeletalMesh", "That asset is not a skeletal mesh."));
+			return;
+		}
+
+		if (FindCopyableLODs(Source).Num() == 0)
+		{
+			FMessageDialog::Open(EAppMsgType::Ok, NoRenderDataError());
 			return;
 		}
 
@@ -234,40 +466,13 @@ namespace CookedSkeletalMeshCopyAction
 			return;
 		}
 
-		USkeletalMesh* NewMesh = NewObject<USkeletalMesh>(Package, NewMeshName, RF_Public | RF_Standalone | RF_Transactional);
-		NewMesh->PreEditChange(nullptr);
-		CopyAssetSettings(Source, NewMesh);
-
-		int32 NumCopiedLODs = 0;
-		for (const int32 SourceLOD : SourceLODs)
+		FText Error;
+		USkeletalMesh* NewMesh = UE::Meatload::CreateSkeletalMeshCopy(Source, Package, NewMeshName, Error);
+		if (!NewMesh)
 		{
-			NewMesh->AddLODInfo(MakeLODInfo(Source->GetLODInfo(SourceLOD), NumCopiedLODs));
-			if (!CopyLOD(Source, RenderData->LODRenderData[SourceLOD], NewMesh, NumCopiedLODs))
-			{
-				UE_LOG(LogMeatloadSkeletalMesh, Warning, TEXT("%s: could not copy LOD %d, it and later LODs are skipped"), *Source->GetName(), SourceLOD);
-				NewMesh->RemoveLODInfo(NumCopiedLODs);
-				break;
-			}
-			++NumCopiedLODs;
-		}
-
-		if (NumCopiedLODs == 0)
-		{
-			NewMesh->ClearFlags(RF_Public | RF_Standalone);
-			NewMesh->MarkAsGarbage();
-			FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("CopyFailed", "Could not rebuild any LOD of this skeletal mesh from its render data."));
+			FMessageDialog::Open(EAppMsgType::Ok, Error);
 			return;
 		}
-
-		NewMesh->SetHasVertexColors(Source->GetHasVertexColors());
-		NewMesh->SetVertexColorGuid(Source->GetHasVertexColors() ? FGuid::NewGuid() : FGuid());
-		NewMesh->PostEditChange();
-
-		FAssetRegistryModule::AssetCreated(NewMesh);
-		Package->MarkPackageDirty();
-
-		UE_LOG(LogMeatloadSkeletalMesh, Log, TEXT("%s: copied %d of %d render LODs (first source LOD %d) to %s"),
-			*Source->GetName(), NumCopiedLODs, RenderData->LODRenderData.Num(), SourceLODs[0], *NewMesh->GetPathName());
 
 		if (GEditor)
 		{
@@ -280,7 +485,7 @@ namespace CookedSkeletalMeshCopyAction
 		UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateLambda([]()
 		{
 			FToolMenuOwnerScoped OwnerScoped(UE_MODULE_NAME);
-			UToolMenu* Menu = UE::ContentBrowser::ExtendToolMenu_AssetContextMenu(USkeletalMesh::StaticClass());
+			UToolMenu* Menu = UE::MeatloadCompat::ExtendAssetContextMenu(USkeletalMesh::StaticClass());
 			if (!Menu)
 			{
 				return;
@@ -289,8 +494,8 @@ namespace CookedSkeletalMeshCopyAction
 			FToolMenuSection& Section = Menu->FindOrAddSection("GetAssetActions");
 			Section.AddDynamicEntry("MeatloadMakeUncookedSkeletalMeshCopyDynamic", FNewToolMenuSectionDelegate::CreateLambda([](FToolMenuSection& InSection)
 			{
-				const UContentBrowserAssetContextMenuContext* Context = UContentBrowserAssetContextMenuContext::FindContextWithAssets(InSection);
-				if (!Context || Context->SelectedAssets.Num() != 1 || !IsCookedSkeletalMeshAsset(Context->SelectedAssets[0]))
+				const TArray<FAssetData> SelectedAssets = UE::MeatloadCompat::GetSelectedAssets(InSection);
+				if (SelectedAssets.Num() != 1 || !IsCookedSkeletalMeshAsset(SelectedAssets[0]))
 				{
 					return;
 				}
@@ -301,12 +506,65 @@ namespace CookedSkeletalMeshCopyAction
 				InSection.AddMenuEntry(
 					"MakeUncookedSkeletalMeshCopy",
 					LOCTEXT("MakeUncookedSkeletalMeshCopy", "Make Uncooked Skeletal Mesh Copy"),
+#if MEATLOAD_UE5
 					LOCTEXT("MakeUncookedSkeletalMeshCopyTooltip", "Create a new editable, uncooked skeletal mesh rebuilt from this cooked mesh's render data: geometry, skin weights, UVs, normals, tangents, vertex colors, materials, sockets, skeleton and physics asset. Morph targets and clothing are stripped at cook and are not copied. Vertices split at UV and normal seams stay split."),
-					FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Duplicate"),
+#else
+					LOCTEXT("MakeUncookedSkeletalMeshCopyTooltip", "Create a new editable, uncooked skeletal mesh rebuilt from this cooked mesh's render data: geometry, skin weights, UVs, normals, tangents, vertex colors, morph targets, materials, sockets, skeleton and physics asset. Clothing is not copied. Vertices split at UV and normal seams stay split."),
+#endif
+					FSlateIcon(MEATLOAD_APP_STYLE_NAME, MEATLOAD_DUPLICATE_ICON),
 					UIAction);
 			}));
 		}));
 	});
+}
+
+USkeletalMesh* UE::Meatload::CreateSkeletalMeshCopy(USkeletalMesh* Source, UPackage* Package, FName AssetName, FText& OutError)
+{
+	using namespace CookedSkeletalMeshCopyAction;
+
+	const TArray<int32> SourceLODs = FindCopyableLODs(Source);
+	if (SourceLODs.Num() == 0)
+	{
+		OutError = NoRenderDataError();
+		return nullptr;
+	}
+	const FSkeletalMeshRenderData* RenderData = Source->GetResourceForRendering();
+
+	USkeletalMesh* NewMesh = NewObject<USkeletalMesh>(Package, AssetName, RF_Public | RF_Standalone | RF_Transactional);
+	NewMesh->PreEditChange(nullptr);
+	CopyAssetSettings(Source, NewMesh);
+
+	int32 NumCopiedLODs = 0;
+	for (const int32 SourceLOD : SourceLODs)
+	{
+		NewMesh->AddLODInfo(MakeLODInfo(Source->GetLODInfo(SourceLOD), NumCopiedLODs));
+		if (!CopyLOD(Source, SourceLOD, RenderData->LODRenderData[SourceLOD], NewMesh, NumCopiedLODs))
+		{
+			UE_LOG(LogMeatloadSkeletalMesh, Warning, TEXT("%s: could not copy LOD %d, it and later LODs are skipped"), *Source->GetName(), SourceLOD);
+			NewMesh->RemoveLODInfo(NumCopiedLODs);
+			break;
+		}
+		++NumCopiedLODs;
+	}
+
+	if (NumCopiedLODs == 0)
+	{
+		NewMesh->ClearFlags(RF_Public | RF_Standalone);
+		UE::MeatloadCompat::MarkAsGarbage(NewMesh);
+		OutError = LOCTEXT("CopyFailed", "Could not rebuild any LOD of this skeletal mesh from its render data.");
+		return nullptr;
+	}
+
+	NewMesh->SetHasVertexColors(Source->GetHasVertexColors());
+	NewMesh->SetVertexColorGuid(Source->GetHasVertexColors() ? FGuid::NewGuid() : FGuid());
+	NewMesh->PostEditChange();
+
+	FAssetRegistryModule::AssetCreated(NewMesh);
+	Package->MarkPackageDirty();
+
+	UE_LOG(LogMeatloadSkeletalMesh, Log, TEXT("%s: copied %d of %d render LODs (first source LOD %d) to %s"),
+		*Source->GetName(), NumCopiedLODs, RenderData->LODRenderData.Num(), SourceLODs[0], *NewMesh->GetPathName());
+	return NewMesh;
 }
 
 #undef LOCTEXT_NAMESPACE

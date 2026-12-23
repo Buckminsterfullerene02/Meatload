@@ -1,4 +1,4 @@
-# Meadload
+# Meatload
 
 Supports:
 - Animation sequence
@@ -7,15 +7,21 @@ Supports:
 - Widget blueprint
 - Blueprint
 
-Plugin depends on some engine changes in: https://github.com/Buckminsterfullerene02/UnrealEngine/tree/sn2-5.7 (reconstructs based on data in cooked assets, so needs cooked engine). Tested on Subnautica 2
+Plugin depends on some engine changes in: https://github.com/Buckminsterfullerene02/UnrealEngine/tree/sn2-5.7 (reconstructs based on data in cooked assets, so needs cooked engine). 
+
+Tested on Subnautica 2 (5.7), Whiskerwood (5.8) & Deep Rock Galactic (4.27)
+
+Please contribute PRs to this repo to support more engine versions!
 
 Obviously the copies do not contain any editor-only data that is stripped from the cooked assets, so some things you might expect to be in those assets are gone.
+
+Additive animations can't be copied yet. On 4.27, skeletal mesh copies don't include clothing, skin weight profiles or per-section flags (disabled, cast shadow, recompute tangents).
 
 The generated blueprint code is a best guess reconstruction, NOT original source code, and may be inaccurate or cause compile errors. 
 
 Use `-run=MeatloadRoundTrip -Dump -Name=<asset> -Out=<dir>` command to dump info of a specific uncooked blueprint to get more info on it, in case it fails to compile or looks wrong.
 
-Test cases (for Subnautica2 project) in `Tests/Content/Mods/BPRoundTrip`, alongside the other provided tooling, are cooked then mounted back to another project as cooked assets, where the make uncooked bp copy is ran on them and the generated ones are compared against the original tests. This is to test that blueprints are "round trippable" (thanks trumank for the idea).
+Test cases (for Subnautica2 project) in `Tests/Content/Mods/BPRoundTrip`, alongside the other provided tooling, are cooked then mounted back to another project as cooked assets, where the make uncooked bp copy is ran on them and the generated ones are compared against the original tests. This is to test that blueprints are "round trippable" (thanks trumank for the idea).Round tripping tests only works on 5.7 or higher as those assets were created on 5.7.
 
 Does macro resolution and node layout properly, which other solutions I've seen cannot do even closely as well as this can. 
 

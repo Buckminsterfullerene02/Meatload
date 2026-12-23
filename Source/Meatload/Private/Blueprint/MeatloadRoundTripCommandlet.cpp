@@ -17,7 +17,10 @@
 #include "Misc/Paths.h"
 #include "UObject/Package.h"
 
+#include "MeatloadCompat.h"
+#if MEATLOAD_UE5
 #include UE_INLINE_GENERATED_CPP_BY_NAME(MeatloadRoundTripCommandlet)
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogMeatloadRoundTrip, Log, All);
 
@@ -114,7 +117,11 @@ int32 UMeatloadRoundTripCommandlet::RunSnapshot(const FString& Params)
 	FARFilter Filter;
 	Filter.PackagePaths.Add(*RootPath);
 	Filter.bRecursivePaths = true;
+#if MEATLOAD_UE5
 	Filter.ClassPaths.Add(UBlueprint::StaticClass()->GetClassPathName());
+#else
+	Filter.ClassNames.Add(UBlueprint::StaticClass()->GetFName());
+#endif
 	Filter.bRecursiveClasses = true;
 	TArray<FAssetData> Assets;
 	AssetRegistry.GetAssets(Filter, Assets);
@@ -127,7 +134,7 @@ int32 UMeatloadRoundTripCommandlet::RunSnapshot(const FString& Params)
 		UBlueprint* Blueprint = Cast<UBlueprint>(Asset.GetAsset());
 		if (!Blueprint || !Blueprint->GeneratedClass)
 		{
-			UE_LOG(LogMeatloadRoundTrip, Error, TEXT("Failed to load blueprint '%s'"), *Asset.GetObjectPathString());
+			UE_LOG(LogMeatloadRoundTrip, Error, TEXT("Failed to load blueprint '%s'"), *UE::MeatloadCompat::GetObjectPathString(Asset));
 			++Failures;
 			continue;
 		}
@@ -226,7 +233,7 @@ int32 UMeatloadRoundTripCommandlet::RunVerify(const FString& Params)
 		}
 
 		// An uncooked source shadowing the cooked one means the test is not measuring a rebuild
-		const bool bCooked = SourceClass->GetPackage()->HasAnyPackageFlags(PKG_Cooked);
+		const bool bCooked = UE::MeatloadCompat::IsCookedPackageFlags(SourceClass->GetPackage()->GetPackageFlags());
 		Result->SetBoolField(TEXT("SourceCooked"), bCooked);
 		if (!bCooked)
 		{
@@ -356,7 +363,7 @@ int32 UMeatloadRoundTripCommandlet::RunDump(const FString& Params)
 		}
 		if (!SourceClass)
 		{
-			SourceClass = LoadObject<UBlueprintGeneratedClass>(nullptr, *(Asset.GetObjectPathString() + TEXT("_C")));
+			SourceClass = LoadObject<UBlueprintGeneratedClass>(nullptr, *(UE::MeatloadCompat::GetObjectPathString(Asset) + TEXT("_C")));
 		}
 		if (!SourceClass)
 		{

@@ -4,7 +4,10 @@
 #include "Animation/AnimBlueprintGeneratedClass.h"
 #include "Animation/AnimInstance.h"
 #include "Animation/AnimNodeBase.h"
+#include "MeatloadCompat.h"
+#if MEATLOAD_UE5
 #include "Animation/AnimSubsystem.h"
+#endif
 #include "Animation/Skeleton.h"
 #include "Engine/Blueprint.h"
 
@@ -21,7 +24,6 @@
 #include "Dialogs/DlgPickAssetPath.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Editor.h"
-#include "Styling/AppStyle.h"
 #include "Misc/DelayedAutoRegister.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/PackageName.h"
@@ -35,12 +37,12 @@ namespace CompiledAnimBlueprintCopyAction
 {
 	static bool IsCompiledAnimBlueprintAsset(const FAssetData& AssetData)
 	{
-		if (!AssetData.IsValid() || (AssetData.PackageFlags & PKG_Cooked) == 0)
+		if (!AssetData.IsValid() || !UE::MeatloadCompat::IsCookedPackageFlags(AssetData.PackageFlags))
 		{
 			return false;
 		}
-		return AssetData.AssetClassPath == UAnimBlueprint::StaticClass()->GetClassPathName()
-			|| AssetData.AssetClassPath == UAnimBlueprintGeneratedClass::StaticClass()->GetClassPathName();
+		return UE::MeatloadCompat::IsAssetClass(AssetData, UAnimBlueprint::StaticClass())
+			|| UE::MeatloadCompat::IsAssetClass(AssetData, UAnimBlueprintGeneratedClass::StaticClass());
 	}
 
 	static UAnimBlueprintGeneratedClass* ResolveAnimBlueprintClass(const FAssetData& AssetData)
@@ -71,7 +73,10 @@ namespace CompiledAnimBlueprintCopyAction
 			{
 				if (StructProp->Struct
 					&& (StructProp->Struct->IsChildOf(FAnimNode_Base::StaticStruct())
-						|| StructProp->Struct->IsChildOf(FAnimSubsystem::StaticStruct())))
+#if MEATLOAD_UE5
+						|| StructProp->Struct->IsChildOf(FAnimSubsystem::StaticStruct())
+#endif
+						))
 				{
 					Names.Add(PropIt->GetFName());
 				}
@@ -82,13 +87,13 @@ namespace CompiledAnimBlueprintCopyAction
 
 	static void Execute(const FToolMenuContext& InContext)
 	{
-		const UContentBrowserAssetContextMenuContext* Context = UContentBrowserAssetContextMenuContext::FindContextWithAssets(InContext);
-		if (!Context || Context->SelectedAssets.Num() != 1)
+		const TArray<FAssetData> SelectedAssets = UE::MeatloadCompat::GetSelectedAssets(InContext);
+		if (SelectedAssets.Num() != 1)
 		{
 			return;
 		}
 
-		const FAssetData& AssetData = Context->SelectedAssets[0];
+		const FAssetData& AssetData = SelectedAssets[0];
 
 		UAnimBlueprintGeneratedClass* SourceABPGC = ResolveAnimBlueprintClass(AssetData);
 		if (!SourceABPGC)
@@ -154,7 +159,7 @@ namespace CompiledAnimBlueprintCopyAction
 
 	static void RegisterMenuForClass(UClass* AssetClass)
 	{
-		UToolMenu* Menu = UE::ContentBrowser::ExtendToolMenu_AssetContextMenu(AssetClass);
+		UToolMenu* Menu = UE::MeatloadCompat::ExtendAssetContextMenu(AssetClass);
 		if (!Menu)
 		{
 			return;
@@ -163,8 +168,8 @@ namespace CompiledAnimBlueprintCopyAction
 		FToolMenuSection& Section = Menu->FindOrAddSection("GetAssetActions");
 		Section.AddDynamicEntry("MeatloadMakeUncookedAnimBlueprintCopyDynamic", FNewToolMenuSectionDelegate::CreateLambda([](FToolMenuSection& InSection)
 		{
-			const UContentBrowserAssetContextMenuContext* Context = UContentBrowserAssetContextMenuContext::FindContextWithAssets(InSection);
-			if (!Context || Context->SelectedAssets.Num() != 1 || !IsCompiledAnimBlueprintAsset(Context->SelectedAssets[0]))
+			const TArray<FAssetData> SelectedAssets = UE::MeatloadCompat::GetSelectedAssets(InSection);
+			if (SelectedAssets.Num() != 1 || !IsCompiledAnimBlueprintAsset(SelectedAssets[0]))
 			{
 				return;
 			}
@@ -176,7 +181,7 @@ namespace CompiledAnimBlueprintCopyAction
 				"MakeUncookedAnimBlueprintCopy",
 				LOCTEXT("MakeUncookedAnimBlueprintCopy", "Make Uncooked Anim Blueprint Copy"),
 				LOCTEXT("MakeUncookedAnimBlueprintCopyTooltip", "Create a new editable, uncooked animation blueprint that is a sibling of this cooked one (same parent class and target skeleton) with a copy of its variables, default values, interfaces and functions and events, with their graphs rebuilt from the cooked bytecode. The anim graph is stripped at cook and comes out empty."),
-				FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Duplicate"),
+				FSlateIcon(MEATLOAD_APP_STYLE_NAME, MEATLOAD_DUPLICATE_ICON),
 				UIAction);
 		}));
 	}
@@ -220,7 +225,9 @@ UBlueprint* UE::Meatload::CreateAnimBlueprintCopy(UAnimBlueprintGeneratedClass* 
 
 	// Apply the skeleton before reconstructing/compiling so the anim compiler has it
 	USkeleton* TargetSkeleton = SourceClass->GetTargetSkeleton();
+#if MEATLOAD_UE5
 	NewBP->bIsTemplate = (TargetSkeleton == nullptr);
+#endif
 	NewBP->TargetSkeleton = TargetSkeleton;
 	if (UAnimBlueprintGeneratedClass* NewClass = Cast<UAnimBlueprintGeneratedClass>(NewBP->GeneratedClass))
 	{

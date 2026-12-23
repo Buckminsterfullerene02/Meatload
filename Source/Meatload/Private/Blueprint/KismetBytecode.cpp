@@ -256,33 +256,42 @@ FString FKScript::ReadString()
 	return Result;
 }
 
+// UE5 (large world coordinates) writes vector, rotator and quat constants as doubles, UE4 as floats
+#if MEATLOAD_UE5
+#define MEATLOAD_READ_REAL ReadDouble
+#else
+#define MEATLOAD_READ_REAL ReadFloat
+#endif
+
 FVector FKScript::ReadVector()
 {
 	FVector Value;
-	Value.X = ReadDouble();
-	Value.Y = ReadDouble();
-	Value.Z = ReadDouble();
+	Value.X = MEATLOAD_READ_REAL();
+	Value.Y = MEATLOAD_READ_REAL();
+	Value.Z = MEATLOAD_READ_REAL();
 	return Value;
 }
 
 FRotator FKScript::ReadRotator()
 {
 	FRotator Value;
-	Value.Pitch = ReadDouble();
-	Value.Yaw = ReadDouble();
-	Value.Roll = ReadDouble();
+	Value.Pitch = MEATLOAD_READ_REAL();
+	Value.Yaw = MEATLOAD_READ_REAL();
+	Value.Roll = MEATLOAD_READ_REAL();
 	return Value;
 }
 
 FQuat FKScript::ReadQuat()
 {
 	FQuat Value;
-	Value.X = ReadDouble();
-	Value.Y = ReadDouble();
-	Value.Z = ReadDouble();
-	Value.W = ReadDouble();
+	Value.X = MEATLOAD_READ_REAL();
+	Value.Y = MEATLOAD_READ_REAL();
+	Value.Z = MEATLOAD_READ_REAL();
+	Value.W = MEATLOAD_READ_REAL();
 	return Value;
 }
+
+#undef MEATLOAD_READ_REAL
 
 uint32 FKScript::ReadSkip()
 {

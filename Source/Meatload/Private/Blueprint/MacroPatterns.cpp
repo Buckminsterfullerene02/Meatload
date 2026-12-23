@@ -1,6 +1,7 @@
 // Finds expanded macro bodies in rebuilt graphs and folds them back into macro instance nodes
 
 #include "Blueprint/MacroPatterns.h"
+#include "MeatloadCompat.h"
 
 #include "EdGraph/EdGraph.h"
 #include "EdGraphSchema_K2.h"
@@ -222,7 +223,7 @@ namespace
 			MacroPin(OutExecOut[Index], EGPD_Output)->MakeLinkTo(Marker->GetExecPin());
 			if (Index == 0)
 			{
-				ChainEnd = Marker->GetThenPin();
+				ChainEnd = UE::MeatloadCompat::GetThenPin(Marker);
 			}
 		}
 		for (int32 Index = 0; Index < OutDataOut.Num() && ChainEnd; ++Index)
@@ -231,11 +232,15 @@ namespace
 			UK2Node_VariableSet* Sink = SpawnSet(Graph, VarName);
 			Schema->TryCreateConnection(MacroPin(OutDataOut[Index], EGPD_Output), Sink->FindPin(VarName, EGPD_Input));
 			ChainEnd->MakeLinkTo(Sink->GetExecPin());
-			ChainEnd = Sink->GetThenPin();
+			ChainEnd = UE::MeatloadCompat::GetThenPin(Sink);
 		}
 
 		FCompilerResultsLog Log;
+#if MEATLOAD_UE5
 		Log.SetSilentMode(true);
+#else
+		Log.bSilentMode = true;
+#endif
 		FKismetEditorUtilities::CompileBlueprint(Probe, EBlueprintCompileOptions::SkipGarbageCollection | EBlueprintCompileOptions::SkipSave, &Log);
 		if (Log.NumErrors > 0 || !Probe->GeneratedClass)
 		{

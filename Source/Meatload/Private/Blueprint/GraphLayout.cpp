@@ -1,6 +1,7 @@
 // Layered layout of rebuilt graphs; execution runs left to right and pure inputs sit in the column before their consumer
 
 #include "Blueprint/GraphLayout.h"
+#include "MeatloadCompat.h"
 
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphNode.h"

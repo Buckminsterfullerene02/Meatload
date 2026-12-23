@@ -1,10 +1,19 @@
 // Add a new asset action on cooked animation sequences to bake their compressed data into a new, uncooked, editable sequence
+// UE5 writes the baked keys through the animation data model, UE4 straight into the sequence's raw tracks and curves
+
+#include "Visual/VisualAssetCopy.h"
+#include "MeatloadCompat.h"
 
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimationAsset.h"
+#if MEATLOAD_UE5
 #include "Animation/AnimData/IAnimationDataController.h"
 #include "Animation/AnimData/IAnimationDataModel.h"
 #include "Animation/AnimData/CurveIdentifier.h"
+#else
+#include "Animation/AnimBoneCompressionCodec.h"
+#include "Animation/AnimCurveCompressionCodec.h"
+#endif
 #include "Animation/Skeleton.h"
 #include "BoneIndices.h"
 #include "Curves/RichCurve.h"
@@ -19,7 +28,6 @@
 #include "Dialogs/DlgPickAssetPath.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Editor.h"
-#include "Styling/AppStyle.h"
 #include "Misc/DelayedAutoRegister.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/PackageName.h"
@@ -32,11 +40,13 @@
 
 #define LOCTEXT_NAMESPACE "MeatloadAnimSequenceCopy"
 
+DEFINE_LOG_CATEGORY_STATIC(LogMeatloadAnimSequence, Log, All);
+
 namespace CompiledAnimSequenceCopyAction
 {
 	static bool IsCookedAnimSequenceAsset(const FAssetData& AssetData)
 	{
-		if (!AssetData.IsValid() || (AssetData.PackageFlags & PKG_Cooked) == 0)
+		if (!AssetData.IsValid() || !UE::MeatloadCompat::IsCookedPackageFlags(AssetData.PackageFlags))
 		{
 			return false;
 		}
@@ -64,14 +74,24 @@ namespace CompiledAnimSequenceCopyAction
 		ReplacementMap.Add(Source, Target);
 		for (UObject* Subobject : Subobjects)
 		{
-			if (Subobject->IsA<UAssetImportData>() || Subobject->GetClass()->ImplementsInterface(UAnimationDataModel::StaticClass()))
+			if (Subobject->IsA<UAssetImportData>())
 			{
 				continue;
 			}
+#if MEATLOAD_UE5
+			if (Subobject->GetClass()->ImplementsInterface(UAnimationDataModel::StaticClass()))
+			{
+				continue;
+			}
+#endif
 			ReplacementMap.Add(Subobject, DuplicateObject<UObject>(Subobject, Target, Subobject->GetFName()));
 		}
 
+#if MEATLOAD_UE5
 		FArchiveReplaceObjectRef<UObject> ReplaceAr(Target, ReplacementMap, EArchiveReplaceObjectFlags::IgnoreOuterRef | EArchiveReplaceObjectFlags::IgnoreArchetypeRef);
+#else
+		FArchiveReplaceObjectRef<UObject> ReplaceAr(Target, ReplacementMap, /*bNullPrivateRefs=*/false, /*bIgnoreOuterRef=*/true, /*bIgnoreArchetypeRef=*/true);
+#endif
 
 		// Notify tracks are editor-only and stripped at cook; recreate one per track index the notifies use
 		int32 NumTracks = 1;
@@ -87,6 +107,7 @@ namespace CompiledAnimSequenceCopyAction
 		Target->RefreshCacheData();
 	}
 
+#if MEATLOAD_UE5
 	// Samples the cooked compressed bone tracks and curves once per key and writes them into the new sequence's data model
 	static bool BakeCompressedData(UAnimSequence* Source, UAnimSequence* Target, FText& OutError)
 	{
@@ -187,30 +208,126 @@ namespace CompiledAnimSequenceCopyAction
 		Controller.CloseBracket(false);
 		return true;
 	}
+#else
+	// Samples the cooked compressed bone tracks and curves once per key and writes them into the new sequence's raw data
+	static bool BakeCompressedData(UAnimSequence* Source, UAnimSequence* Target, FText& OutError)
+	{
+		const FReferenceSkeleton& RefSkeleton = Source->GetSkeleton()->GetReferenceSkeleton();
+		const FCompressedAnimSequence& Compressed = Source->CompressedData;
+		const TArray<FTrackToSkeletonMap>& TrackMap = Compressed.CompressedTrackToSkeletonMapTable;
+		const TArray<FSmartName>& CurveNames = Compressed.CompressedCurveNames;
+
+		const bool bCanReadBones = Compressed.BoneCompressionCodec && Compressed.CompressedDataStructure.IsValid();
+		const bool bCanReadCurves = Compressed.CurveCompressionCodec != nullptr;
+		if ((TrackMap.Num() == 0 && CurveNames.Num() == 0) || (TrackMap.Num() > 0 && !bCanReadBones) || (CurveNames.Num() > 0 && !bCanReadCurves))
+		{
+			OutError = LOCTEXT("NoCompressedData", "This animation has no valid compressed data to bake.");
+			return false;
+		}
+
+		// The original key count survives cooking, even when frame stripping dropped keys from the compressed data
+		const int32 NumKeys = FMath::Max(Source->GetRawNumberOfFrames(), 1);
+		const float KeyInterval = NumKeys > 1 ? Source->SequenceLength / (NumKeys - 1) : 0.0f;
+		auto KeyTime = [&](int32 KeyIndex)
+		{
+			return FMath::Min(KeyIndex * KeyInterval, Source->SequenceLength);
+		};
+
+		FScopedSlowTask SlowTask(static_cast<float>(TrackMap.Num() + CurveNames.Num()), LOCTEXT("Baking", "Baking cooked animation"));
+		SlowTask.MakeDialog();
+
+		// Drops the raw track map copied from the cooked asset, whose tracks were stripped
+		Target->CleanAnimSequenceForImport();
+		Target->SetRawNumberOfFrame(NumKeys);
+
+		for (int32 TrackIndex = 0; TrackIndex < TrackMap.Num(); ++TrackIndex)
+		{
+			SlowTask.EnterProgressFrame();
+			// Virtual bones come after the raw bones, and compressing the copy generates their tracks again
+			const int32 BoneIndex = TrackMap[TrackIndex].BoneTreeIndex;
+			if (BoneIndex < 0 || BoneIndex >= RefSkeleton.GetRawBoneNum())
+			{
+				continue;
+			}
+
+			FRawAnimSequenceTrack Track;
+			Track.PosKeys.Reserve(NumKeys);
+			Track.RotKeys.Reserve(NumKeys);
+			Track.ScaleKeys.Reserve(NumKeys);
+			for (int32 KeyIndex = 0; KeyIndex < NumKeys; ++KeyIndex)
+			{
+				FTransform BoneTransform = RefSkeleton.GetRefBonePose()[BoneIndex];
+				Source->GetBoneTransform(BoneTransform, TrackIndex, KeyTime(KeyIndex), /*bUseRawData=*/false);
+				Track.PosKeys.Add(BoneTransform.GetTranslation());
+				Track.RotKeys.Add(BoneTransform.GetRotation().GetNormalized());
+				Track.ScaleKeys.Add(BoneTransform.GetScale3D());
+			}
+			Target->AddNewRawTrack(RefSkeleton.GetBoneName(BoneIndex), &Track);
+		}
+
+		Target->RawCurveData.FloatCurves.Reset();
+		for (const FSmartName& CurveName : CurveNames)
+		{
+			SlowTask.EnterProgressFrame();
+
+			TArray<FRichCurveKey> CurveKeys;
+			CurveKeys.Reserve(NumKeys);
+			for (int32 KeyIndex = 0; KeyIndex < NumKeys; ++KeyIndex)
+			{
+				const float Time = KeyTime(KeyIndex);
+				FRichCurveKey& Key = CurveKeys.Emplace_GetRef(Time, Compressed.CurveCompressionCodec->DecompressCurve(Compressed, CurveName.UID, Time));
+				Key.InterpMode = RCIM_Linear;
+			}
+
+			FFloatCurve Curve(CurveName, AACF_DefaultCurve);
+			Curve.FloatCurve.SetKeys(CurveKeys);
+			Target->RawCurveData.FloatCurves.Add(Curve);
+		}
+
+		if (Source->RetargetSourceAssetReferencePose.Num() > 0)
+		{
+			UE_LOG(LogMeatloadAnimSequence, Warning, TEXT("%s: the retarget source mesh is stripped at cook, set Retarget Source Asset on the copy if it needs retargeting"), *Source->GetName());
+		}
+
+		Target->PostProcessSequence();
+		return true;
+	}
+#endif
+
+	static bool CanCopy(const UAnimSequence* Source, FText& OutError)
+	{
+		if (!Source->GetSkeleton())
+		{
+			OutError = LOCTEXT("NoSkeleton", "This animation has no skeleton, so its tracks can't be baked.");
+			return false;
+		}
+		if (Source->IsValidAdditive())
+		{
+			OutError = LOCTEXT("Additive", "Additive animations store deltas against a base pose, so baking them isn't supported yet.");
+			return false;
+		}
+		return true;
+	}
 
 	static void Execute(const FToolMenuContext& InContext)
 	{
-		const UContentBrowserAssetContextMenuContext* Context = UContentBrowserAssetContextMenuContext::FindContextWithAssets(InContext);
-		if (!Context || Context->SelectedAssets.Num() != 1)
+		const TArray<FAssetData> SelectedAssets = UE::MeatloadCompat::GetSelectedAssets(InContext);
+		if (SelectedAssets.Num() != 1)
 		{
 			return;
 		}
 
-		const FAssetData& AssetData = Context->SelectedAssets[0];
+		const FAssetData& AssetData = SelectedAssets[0];
 		UAnimSequence* Source = Cast<UAnimSequence>(AssetData.GetAsset());
 		if (!Source)
 		{
 			FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("NotAnAnimSequence", "That asset is not an animation sequence."));
 			return;
 		}
-		if (!Source->GetSkeleton())
+		FText Error;
+		if (!CanCopy(Source, Error))
 		{
-			FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("NoSkeleton", "This animation has no skeleton, so its tracks can't be baked."));
-			return;
-		}
-		if (Source->IsValidAdditive())
-		{
-			FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("Additive", "Additive animations store deltas against a base pose, so baking them isn't supported yet."));
+			FMessageDialog::Open(EAppMsgType::Ok, Error);
 			return;
 		}
 
@@ -245,21 +362,12 @@ namespace CompiledAnimSequenceCopyAction
 			return;
 		}
 
-		UAnimSequence* NewSequence = NewObject<UAnimSequence>(Package, Source->GetClass(), NewAssetName, RF_Public | RF_Standalone | RF_Transactional);
-		CopyPropertiesAndSubobjects(Source, NewSequence);
-		NewSequence->SetSkeleton(Source->GetSkeleton());
-
-		FText Error;
-		if (!BakeCompressedData(Source, NewSequence, Error))
+		UAnimSequence* NewSequence = UE::Meatload::CreateAnimSequenceCopy(Source, Package, NewAssetName, Error);
+		if (!NewSequence)
 		{
 			FMessageDialog::Open(EAppMsgType::Ok, Error);
-			NewSequence->ClearFlags(RF_Public | RF_Standalone);
-			NewSequence->MarkAsGarbage();
 			return;
 		}
-
-		FAssetRegistryModule::AssetCreated(NewSequence);
-		Package->MarkPackageDirty();
 
 		if (GEditor)
 		{
@@ -272,7 +380,7 @@ namespace CompiledAnimSequenceCopyAction
 		UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateLambda([]()
 		{
 			FToolMenuOwnerScoped OwnerScoped(UE_MODULE_NAME);
-			UToolMenu* Menu = UE::ContentBrowser::ExtendToolMenu_AssetContextMenu(UAnimSequence::StaticClass());
+			UToolMenu* Menu = UE::MeatloadCompat::ExtendAssetContextMenu(UAnimSequence::StaticClass());
 			if (!Menu)
 			{
 				return;
@@ -281,8 +389,8 @@ namespace CompiledAnimSequenceCopyAction
 			FToolMenuSection& Section = Menu->FindOrAddSection("GetAssetActions");
 			Section.AddDynamicEntry("MeatloadMakeUncookedAnimSequenceCopyDynamic", FNewToolMenuSectionDelegate::CreateLambda([](FToolMenuSection& InSection)
 			{
-				const UContentBrowserAssetContextMenuContext* Context = UContentBrowserAssetContextMenuContext::FindContextWithAssets(InSection);
-				if (!Context || Context->SelectedAssets.Num() != 1 || !IsCookedAnimSequenceAsset(Context->SelectedAssets[0]))
+				const TArray<FAssetData> SelectedAssets = UE::MeatloadCompat::GetSelectedAssets(InSection);
+				if (SelectedAssets.Num() != 1 || !IsCookedAnimSequenceAsset(SelectedAssets[0]))
 				{
 					return;
 				}
@@ -294,11 +402,36 @@ namespace CompiledAnimSequenceCopyAction
 					"MakeUncookedAnimSequenceCopy",
 					LOCTEXT("MakeUncookedAnimSequenceCopy", "Make Uncooked Animation Copy"),
 					LOCTEXT("MakeUncookedAnimSequenceCopyTooltip", "Create a new editable, uncooked animation sequence by sampling this cooked one's compressed bone tracks and curves once per key. The result matches what the game plays; precision lost to compression can't be recovered."),
-					FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Duplicate"),
+					FSlateIcon(MEATLOAD_APP_STYLE_NAME, MEATLOAD_DUPLICATE_ICON),
 					UIAction);
 			}));
 		}));
 	});
+}
+
+UAnimSequence* UE::Meatload::CreateAnimSequenceCopy(UAnimSequence* Source, UPackage* Package, FName AssetName, FText& OutError)
+{
+	using namespace CompiledAnimSequenceCopyAction;
+
+	if (!CanCopy(Source, OutError))
+	{
+		return nullptr;
+	}
+
+	UAnimSequence* NewSequence = NewObject<UAnimSequence>(Package, Source->GetClass(), AssetName, RF_Public | RF_Standalone | RF_Transactional);
+	CopyPropertiesAndSubobjects(Source, NewSequence);
+	NewSequence->SetSkeleton(Source->GetSkeleton());
+
+	if (!BakeCompressedData(Source, NewSequence, OutError))
+	{
+		NewSequence->ClearFlags(RF_Public | RF_Standalone);
+		UE::MeatloadCompat::MarkAsGarbage(NewSequence);
+		return nullptr;
+	}
+
+	FAssetRegistryModule::AssetCreated(NewSequence);
+	Package->MarkPackageDirty();
+	return NewSequence;
 }
 
 #undef LOCTEXT_NAMESPACE
